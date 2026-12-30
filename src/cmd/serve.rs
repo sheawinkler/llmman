@@ -503,6 +503,8 @@ struct RunningModel {
     context_window: Option<u32>,
     /// A decision model: refuses what [`Task::refuse_decision`] says.
     decision: bool,
+    /// A GGUF with a pooling type (see [`Task::refuse_embedding`]).
+    embedding: bool,
     /// `minimal` and `low` get a thinking budget (`openai::apply_effort_budget`):
     /// llama-server, the model's own template, which thinks without levels,
     /// and no `--reasoning-budget` of the user's.
@@ -2603,6 +2605,19 @@ impl Task {
         Some(AppError::status(StatusCode::BAD_REQUEST, message))
     }
 
+    /// An embedding model can still be preloaded or asked for embeddings.
+    fn refuse_embedding(self, model: &str) -> Option<AppError> {
+        (self == Self::Generate).then(|| {
+            AppError::status(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "{model} is an embedding model: it answers /v1/embeddings and /api/embed \
+                     and does not generate text"
+                ),
+            )
+        })
+    }
+
     /// The 400 for sending this task to the speech model `model`, which
     /// transcribes audio and nothing else ([`Engine::Speech`]).
     fn refuse_speech(self, model: &str) -> Option<AppError> {
@@ -2659,22 +2674,23 @@ async fn ensure_model_for(
             metrics::record_load_failure(&model);
         }
     })?;
-    // A cold load was refused in resolve_target; this is a model already
-    // loaded: a decision model, or a speech worker another request loaded.
-    // A peer or provider judges for itself.
+    // resolve_target checks cold loads. Check models another request
+    // already loaded here. A peer or provider judges for itself.
     if task != Task::Other && matches!(target, Target::Local(_)) {
-        let (decision, speech) = {
+        let (decision, speech, embedding) = {
             let mgr = state.0.manager.lock().await;
             let running = mgr.running.get(&model);
             (
                 running.is_some_and(|m| m.decision),
                 running.is_some_and(|m| m.process.engine() == Engine::Speech),
+                running.is_some_and(|m| m.embedding),
             )
         };
         let refusal = decision
             .then(|| task.refuse_decision(&model))
             .flatten()
-            .or_else(|| speech.then(|| task.refuse_speech(&model)).flatten());
+            .or_else(|| speech.then(|| task.refuse_speech(&model)).flatten())
+            .or_else(|| embedding.then(|| task.refuse_embedding(&model)).flatten());
         if let Some(refusal) = refusal {
             guard.release_idle();
             return Err(refusal);
@@ -2969,7 +2985,7 @@ async fn resolve_target(
     let trained_ctx = gguf_info.as_ref().and_then(gguf_trained_ctx);
     // `Some` marks an embedding model; see embedding_model_ctx.
     let embedding_ctx = gguf_info.as_ref().and_then(embedding_model_ctx);
-    // Both refused before anything is evicted or spawned.
+    // Refuse unsupported tasks before anything is evicted or spawned.
     let decision = gguf_info.as_ref().is_some_and(|info| info.is_decision());
     // a speech-LM decoder (Nemotron Transcribe) is only known by the audio encoder stored beside it
     let speech_lm = match (&model_path, mounted) {
@@ -3009,6 +3025,10 @@ async fn resolve_target(
     }
     if speech {
         if let Some(refusal) = task.refuse_speech(model_ref) {
+            return Err(refusal);
+        }
+    } else if embedding_ctx.is_some() {
+        if let Some(refusal) = task.refuse_embedding(model_ref) {
             return Err(refusal);
         }
     }
@@ -3601,6 +3621,7 @@ async fn resolve_target(
             in_flight: 1,
             parallel_slots,
             decision,
+            embedding: embedding_ctx.is_some(),
             effort_budget,
             effort_budget_message,
             thinking,

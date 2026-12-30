@@ -10482,6 +10482,92 @@ async fn systemone_explains_a_text_that_does_not_fit_one_batch() {
     assert_eq!(v["error"]["message"], "something else");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn an_embedding_model_is_refused_before_it_loads() {
+    let (state, _, dir) = serve_store(
+        "embedding-cold",
+        &[(
+            "embedcold",
+            GGUF_V3,
+            "model.gguf",
+            gguf_bytes(&[("llama.pooling_type", 1)]),
+        )],
+    )
+    .await;
+    let key = running_key(&state, "docker.io/ai/bystander");
+    state
+        .0
+        .manager
+        .lock()
+        .await
+        .running
+        .insert(key.clone(), running_model_fixture(None, Duration::ZERO, 0));
+    let Err(err) = ensure_model_for(
+        &state,
+        "docker.io/ai/embedcold",
+        None,
+        LoadOptions::default(),
+        Task::Generate,
+    )
+    .await
+    else {
+        panic!("an embedding model cannot generate text");
+    };
+    assert_eq!(err.1, StatusCode::BAD_REQUEST, "{:#}", err.0);
+    assert!(format!("{:#}", err.0).contains("is an embedding model"));
+    let mgr = state.0.manager.lock().await;
+    assert_eq!(mgr.running.len(), 1, "nothing was loaded");
+    assert!(mgr.running.contains_key(&key), "nothing was evicted");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_embedding_model_refuses_only_generation() {
+    use serde_json::json;
+
+    let model = "embeddinggemma";
+    let (base, state) = serve_over_state(model, llama_server_standin(), false).await;
+    for m in state.0.manager.lock().await.running.values_mut() {
+        m.embedding = true;
+    }
+    let chat = json!({
+        "model": model, "messages": [{ "role": "user", "content": "Hello" }], "max_tokens": 8
+    });
+    let prompt = json!({ "model": model, "prompt": "Hello" });
+    let input = json!({ "model": model, "input": "Hello" });
+    let client = stand_in_client();
+    for (route, body) in [
+        ("/api/chat", &chat),
+        ("/api/generate", &prompt),
+        ("/v1/chat/completions", &chat),
+        ("/v1/completions", &prompt),
+        ("/v1/responses", &input),
+        ("/v1/messages", &chat),
+    ] {
+        let resp = client
+            .post(format!("{base}{route}"))
+            .json(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{route}");
+        let text = resp.text().await.unwrap();
+        assert!(
+            text.contains("is an embedding model") && text.contains("/v1/embeddings"),
+            "{route}: {text}"
+        );
+    }
+    for (route, body) in [
+        ("/api/chat", json!({ "messages": [] })),
+        ("/api/generate", json!({})),
+        ("/api/embed", input.clone()),
+        ("/api/embeddings", prompt),
+        ("/v1/embeddings", input),
+    ] {
+        post_with(&base, route, body, json!({ "model": model })).await;
+    }
+}
+
 /// A decision model refuses generating and embedding with a 400, as ollama does.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_decision_model_refuses_to_generate_or_embed() {

@@ -216,6 +216,10 @@ is cut to that many values and re-normalised. An input longer than the
 model's context is cut to it by `/api/embed` (unless `truncate` is `false`)
 and is a `400` on `/v1/embeddings`, as on OpenAI's.
 
+Asking a local GGUF embedding model to generate text returns `400` before
+loading it, or if it is already loaded. You can still preload it without
+a prompt.
+
 `/api/tags` lists each model with the `details` `/api/show` gives it (`format`,
 `family`, `parameter_size`, `quantization_level`), read from the GGUF header
 once per model.
